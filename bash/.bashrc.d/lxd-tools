@@ -1,0 +1,172 @@
+#!/bin/bash
+
+# Mount the current directory into an LXD instance and shell into it (maubuz Aug 2026)
+#
+# For trying code out on a clean machine without installing anything on this
+# one. Picks an instance with fzf across every project, bind-mounts $PWD into
+# it, and drops you in a shell already sitting in that directory.
+#
+# The mount is live, not a copy: edit here with your own editor, run there.
+# It also outlives the shell, so you can leave and come back without
+# re-mounting, and it survives a reboot of the instance. Remove it with -u.
+#
+# It behaves like a local directory in almost every respect — measured on an
+# Ubuntu 26.04 VM: ownership maps both ways, the executable bit is honoured,
+# symlinks/rename/delete work, and throughput matches the guest's own disk.
+#
+# One real difference. Edits made HERE do not fire inotify inside the instance,
+# so a watcher running there (vite, nodemon, cargo-watch, entr) will not react
+# to you saving a file. Changes made inside the instance do fire normally. Run
+# the build by hand, or run the watcher on this side.
+#
+# VMs share directories only, never a single file, and need lxd-agent running.
+#
+#   lxd-dev             pick an instance, mount $PWD, shell in
+#   lxd-dev -u          pick an instance, unmount $PWD from it
+#   lxd-dev -l          list directories this shell has mounted into an instance
+#   lxd-dev -h          this help
+function lxd-dev() {
+    local guest_root="${LXD_DEV_MOUNT:-/mnt}"
+    local mode=mount
+
+    case "${1:-}" in
+        -u | --umount | --unmount) mode=umount ;;
+        -l | --list) mode=list ;;
+        -h | --help)
+            # Print the header comment block, stopping at the first line that
+            # is not a comment, so the help cannot drift out of sync with a
+            # hardcoded line range.
+            awk 'NR > 2 && /^#/ { sub(/^#[[:space:]]?/, ""); print; next }
+                 NR > 2 { exit }' "${BASH_SOURCE[0]}"
+            return 0
+            ;;
+        "") ;;
+        *)
+            echo "lxd-dev: unknown option '$1' (try -h)" >&2
+            return 1
+            ;;
+    esac
+
+    command -v lxc >/dev/null || { echo "lxd-dev: lxc not found" >&2; return 1; }
+    command -v fzf >/dev/null || { echo "lxd-dev: fzf not found" >&2; return 1; }
+
+    # Device name has to be stable for a given directory so that re-running in
+    # the same place finds the existing mount instead of stacking another one.
+    # The basename alone would collide between ~/Code/foo and ~/other/foo, which
+    # would silently mount the wrong tree, so a short hash of the full path is
+    # appended.
+    local base hash devname guest_path
+    base=$(basename "$PWD" | tr -c 'a-zA-Z0-9_-' '-' | cut -c1-32)
+    hash=$(printf '%s' "$PWD" | sha1sum | cut -c1-6)
+    devname="dev-${base}-${hash}"
+    guest_path="${guest_root}/${base}"
+
+    if [[ $mode == list ]]; then
+        local proj name
+        while IFS=, read -r proj name _ _; do
+            lxc config device show "$name" --project "$proj" 2>/dev/null |
+                grep -q "^${devname}:" &&
+                echo "  ${proj}/${name}  ->  ${guest_path}"
+        done < <(lxc list --all-projects -c enst --format csv)
+        return 0
+    fi
+
+    # project,name,state,type — one clean line each, no embedded commas.
+    local selection
+    selection=$(lxc list --all-projects -c enst --format csv |
+        awk -F, '{printf "%-10s %-24s %-8s %s\n", $1, $2, $3, $4}' |
+        fzf --prompt="LXD instance to mount $(basename "$PWD") into: " \
+            --height=40% --layout=reverse --border \
+            --header="PROJECT    NAME                     STATE    TYPE")
+
+    if [[ -z "$selection" ]]; then
+        echo "No instance selected."
+        return 1
+    fi
+
+    local project instance state type
+    read -r project instance state type <<<"$selection"
+
+    if [[ $mode == umount ]]; then
+        if lxc config device show "$instance" --project "$project" 2>/dev/null |
+            grep -q "^${devname}:"; then
+            lxc config device remove "$instance" "$devname" --project "$project"
+        else
+            echo "$PWD is not mounted into ${project}/${instance}."
+        fi
+        return 0
+    fi
+
+    # A stopped instance can take the device, but nothing can be run in it, and
+    # a VM needs its agent up before exec works at all.
+    if [[ $state != RUNNING ]]; then
+        echo "Starting ${project}/${instance}..."
+        lxc start "$instance" --project "$project" || return 1
+    fi
+
+    local waited=0
+    until lxc exec "$instance" --project "$project" -- true 2>/dev/null; do
+        ((waited++ >= 60)) && {
+            echo "lxd-dev: ${project}/${instance} is not answering exec." >&2
+            [[ $type == VIRTUAL-MACHINE ]] &&
+                echo "  A VM needs lxd-agent running inside it." >&2
+            return 1
+        }
+        sleep 1
+    done
+
+    if lxc config device show "$instance" --project "$project" 2>/dev/null |
+        grep -q "^${devname}:"; then
+        echo "Already mounted at ${guest_path}."
+    else
+        echo "Mounting $PWD -> ${project}/${instance}:${guest_path}"
+        # shift=true maps this user's ownership into an unprivileged container,
+        # which otherwise sees every file as nobody. VMs get the directory over
+        # virtiofs and have no idmap to apply, so the option is only passed for
+        # containers.
+        local -a shift_opt=()
+        [[ $type == CONTAINER ]] && shift_opt=(shift=true)
+        lxc config device add "$instance" "$devname" disk \
+            source="$PWD" path="$guest_path" "${shift_opt[@]}" \
+            --project "$project" || return 1
+    fi
+
+    # Adding the device only records it in the instance's config; something
+    # inside still has to mount it, and in a VM that is lxd-agent over virtiofs.
+    # When the agent is missing or unhappy the device is listed quite happily
+    # and the guest path is just an empty directory, which is a confusing way to
+    # find out. Check the mount is really there.
+    if ! lxc exec "$instance" --project "$project" -- \
+        findmnt -rno TARGET "$guest_path" >/dev/null 2>&1; then
+        echo "lxd-dev: the device was added but nothing is mounted at ${guest_path}." >&2
+        if [[ $type == VIRTUAL-MACHINE ]]; then
+            echo "  A VM mounts shares with lxd-agent over virtiofs; check it is running:" >&2
+            echo "    lxc exec $instance --project $project -- systemctl status lxd-agent" >&2
+        fi
+        return 1
+    fi
+
+    # Shell in as this user's own uid, not root. "lxc exec" defaults to root,
+    # and both mapping schemes are keyed on the numeric id — identity for a VM's
+    # virtiofs share, the idmap for a shifted container — so a root shell writes
+    # files that land here owned by root. Measured: a build or an "npm install"
+    # would leave artefacts you cannot edit without sudo.
+    # Matched by number rather than name, so it does not depend on the guest
+    # account being called "ubuntu".
+    local -a as_user=()
+    local guest_home host_gid
+    host_gid=$(id -g)
+    guest_home=$(lxc exec "$instance" --project "$project" -- \
+        getent passwd "$UID" 2>/dev/null | cut -d: -f6)
+    if [[ -n "$guest_home" ]]; then
+        as_user=(--user "$UID" --group "$host_gid" --env "HOME=$guest_home")
+    else
+        echo "Note: no uid $UID in ${project}/${instance}, so the shell runs as root." >&2
+        echo "      Files it creates in ${guest_path} will be root-owned here." >&2
+    fi
+
+    echo "Shelling into ${project}/${instance} at ${guest_path}"
+    echo "(the mount stays after you exit; 'lxd-dev -u' removes it)"
+    lxc exec "$instance" --project "$project" --cwd "$guest_path" \
+        "${as_user[@]}" -- bash
+}
