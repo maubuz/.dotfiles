@@ -1,0 +1,1 @@
+alias model-compare="/home/mau/Canonical/model-compare/model_compare.py --exclude-free --priority quality --top 10"

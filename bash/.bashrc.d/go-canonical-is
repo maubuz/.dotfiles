@@ -1,0 +1,28 @@
+#!/bin/bash
+
+## Instructions from Osama Kassem via MM on Aug 28 2026
+
+# sudo snap install go --classic
+
+# Add go to path.
+export GOPATH=$HOME/go
+export PATH=$PATH:$GOPATH/bin
+export GOPRIVATE='github.com/*'
+
+# Clone the uni-backend repo and build the unictl binary
+# git clone git@github.com:canonical/uni-backend.git
+# cd uni-backend
+# make install
+
+# Set it against production and login using the CIdP
+export UNIBACKEND_URL=https://uni-backend.canonical.com
+# export UNIBACKEND_URL=https://uni-backend.staging.canonical.com
+# unictl login
+
+# Run unictl --help for options
+
+function unictl-entitlements() {
+
+    local email="${1}"
+    unictl list-entitlements --userEmail "${email}" | nvim -R -c 'set ft=json' -
+}
